@@ -1,31 +1,39 @@
 import os
-import httpx
+import re
+import asyncio
+import traceback
 
-ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY")
-ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID")
+import edge_tts
+
+VOICE = os.getenv("EDGE_TTS_VOICE", "en-IN-NeerjaNeural")
+
+
+def _clean_text(text: str) -> str:
+    # Strip markdown and emojis so the voice doesn't read them out
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"[*_`#>~]", "", text)
+    text = re.sub(r"[\U00010000-\U0010ffff\u2600-\u27bf]", "", text)
+    return text.strip()[:3000]
+
+
+async def _synthesize(text: str) -> bytes:
+    communicate = edge_tts.Communicate(text, VOICE)
+    audio = bytearray()
+    async for chunk in communicate.stream():
+        if chunk["type"] == "audio":
+            audio.extend(chunk["data"])
+    return bytes(audio)
+
 
 async def text_to_speech(text: str) -> bytes:
-    url = f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}"
-    
-    headers = {
-        "xi-api-key": ELEVENLABS_API_KEY,
-        "Content-Type": "application/json",
-        "Accept": "audio/mpeg",
-    }
-    
-    payload = {
-        "text": text,
-        "model_id": "eleven_turbo_v2",
-        "voice_settings": {
-            "stability": 0.5,
-            "similarity_boost": 0.75,
-            "style": 0.3,
-            "use_speaker_boost": True,
-        }
-    }
-    
-    async with httpx.AsyncClient(timeout=30) as client:
-        response = await client.post(url, json=payload, headers=headers)
-        if not response.is_success:
-            raise Exception(f"ElevenLabs error: {response.text}")
-        return response.content
+    clean = _clean_text(text)
+    if not clean:
+        raise Exception("Nothing to speak after cleaning text")
+    try:
+        audio = await asyncio.wait_for(_synthesize(clean), timeout=20)
+        if not audio:
+            raise Exception("edge-tts returned no audio")
+        return audio
+    except Exception:
+        traceback.print_exc()
+        raise
