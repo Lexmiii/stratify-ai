@@ -1,5 +1,5 @@
 from db.mongo import sessions_collection
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 
 async def save_session(session_id: str, goal: str, roadmap: dict):
     await sessions_collection.update_one(
@@ -87,3 +87,41 @@ async def toggle_pin(session_id: str):
 async def delete_chat(session_id: str):
     await sessions_collection.delete_one({"session_id": session_id})
     return {"session_id": session_id, "deleted": True}
+
+
+# ---------- pending actions (confirmation layer) ----------
+# Lexi remembers one thing she is waiting for a yes on (for example "send this draft").
+# It lives on the chat's own document, and expires after a few minutes.
+
+async def save_pending_action(session_id: str, action: dict):
+    await sessions_collection.update_one(
+        {"session_id": session_id},
+        {"$set": {"pending_action": {
+            **action,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }}},
+    )
+
+async def get_pending_action(session_id: str, max_age_minutes: int = 15):
+    session = await sessions_collection.find_one(
+        {"session_id": session_id},
+        {"_id": 0, "pending_action": 1},
+    )
+    pending = (session or {}).get("pending_action")
+    if not pending:
+        return None
+    try:
+        created = datetime.fromisoformat(pending.get("created_at", ""))
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) - created > timedelta(minutes=max_age_minutes):
+            return None
+    except Exception:
+        return None
+    return pending
+
+async def clear_pending_action(session_id: str):
+    await sessions_collection.update_one(
+        {"session_id": session_id},
+        {"$unset": {"pending_action": ""}},
+    )
