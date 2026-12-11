@@ -31,6 +31,13 @@ class GmailTool(BaseTool):
                 params.get("subject"),
                 params.get("body"),
             )
+        elif action == "update_draft":
+            return self._update_draft(
+                params.get("draft_id"),
+                params.get("to"),
+                params.get("subject"),
+                params.get("body"),
+            )
         elif action == "send_draft":
             return self._send_draft(params.get("draft_id"))
         elif action == "unread_count":
@@ -262,18 +269,19 @@ class GmailTool(BaseTool):
         except Exception as e:
             return {"success": False, "data": None, "error": str(e)}
 
+    def _build_raw(self, to: str, subject: str, body: str) -> str:
+        message = email_lib.message.EmailMessage()
+        message["To"] = to
+        message["Subject"] = subject
+        message.set_content(body)
+        return base64.urlsafe_b64encode(message.as_bytes()).decode()
+
     def _send_email(self, to: str, subject: str, body: str) -> dict:
         try:
             service = self._get_service()
-            message = email_lib.message.EmailMessage()
-            message["To"] = to
-            message["Subject"] = subject
-            message.set_content(body)
-
-            encoded = base64.urlsafe_b64encode(message.as_bytes()).decode()
             result = service.users().messages().send(
                 userId="me",
-                body={"raw": encoded},
+                body={"raw": self._build_raw(to, subject, body)},
             ).execute()
 
             return {"success": True, "data": {"message_id": result["id"]}, "error": None}
@@ -284,19 +292,31 @@ class GmailTool(BaseTool):
     def _draft_email(self, to: str, subject: str, body: str) -> dict:
         try:
             service = self._get_service()
-            message = email_lib.message.EmailMessage()
-            message["To"] = to
-            message["Subject"] = subject
-            message.set_content(body)
-
-            encoded = base64.urlsafe_b64encode(message.as_bytes()).decode()
             result = service.users().drafts().create(
                 userId="me",
-                body={"message": {"raw": encoded}},
+                body={"message": {"raw": self._build_raw(to, subject, body)}},
             ).execute()
 
             return {"success": True, "data": {"draft_id": result["id"]}, "error": None}
 
+        except Exception as e:
+            return {"success": False, "data": None, "error": str(e)}
+
+    def _update_draft(self, draft_id: str, to: str, subject: str, body: str) -> dict:
+        try:
+            if not draft_id:
+                return {"success": False, "data": None, "error": "No draft ID to update."}
+            service = self._get_service()
+            result = service.users().drafts().update(
+                userId="me",
+                id=draft_id,
+                body={"message": {"raw": self._build_raw(to, subject, body)}},
+            ).execute()
+            return {
+                "success": True,
+                "data": {"draft_id": result.get("id", draft_id)},
+                "error": None,
+            }
         except Exception as e:
             return {"success": False, "data": None, "error": str(e)}
 

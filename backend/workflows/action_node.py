@@ -11,6 +11,8 @@ FIXED_USER_ID = "lexi_user_main"
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
 INTENT_PROMPT = """You are Lexi's action router. Extract the intent from the user message and return JSON.
 
 GMAIL rules:
@@ -123,6 +125,26 @@ For casual: "- Lekshmi"
 Return ONLY this JSON:
 {{"subject": "subject here", "body": "complete email body here"}}"""
 
+EMAIL_EDIT_PROMPT = """You are Lexi, editing an email draft on behalf of Lekshmi Prasad.
+
+CURRENT DRAFT:
+To: {to}
+Subject: {subject}
+Body:
+{body}
+
+EDIT REQUEST FROM LEKSHMI: {instruction}
+
+RULES:
+1. Change only what the edit request asks for. Keep everything else as it is.
+2. NEVER write anything in square brackets.
+3. Keep the sign-off as "Lekshmi".
+4. If the request changes the recipient, put the new email address in "to". Otherwise keep the current "to".
+5. The result must be 100% ready to send.
+
+Return ONLY this JSON:
+{{"to": "email address", "subject": "subject here", "body": "complete email body here"}}"""
+
 SYNTHESIS_PROMPT = """You are Lexi, a warm intelligent personal AI assistant.
 
 You just performed a real action for the user using their Google account.
@@ -136,7 +158,6 @@ STRICT RULES:
 - For "is free" — say clearly if they are free or busy and list what's there
 - For created events — confirm the event name, date and time
 - For drive files — list file names and offer to open/summarize
-- For draft/send email — confirm naturally
 - For email search — summarize what was found
 - Never show raw JSON
 - No code blocks
@@ -182,6 +203,131 @@ def _clean_email_text(text: str, recipient_name: str = "") -> str:
     return text.strip()
 
 
+def _draft_preview(to: str, subject: str, body: str) -> str:
+    return f"To: {to}\nSubject: {subject}\n\n{body}"
+
+
+async def run_pending_action(pending: dict, db) -> dict:
+    """Runs the action Lexi was waiting for a yes on. Returns {success, response}."""
+    if not pending or pending.get("type") != "send_draft":
+        return {"success": False, "response": "I'm not sure what you want me to send. Could you ask again?"}
+
+    creds = await get_credentials(FIXED_USER_ID, db)
+    if not creds:
+        return {
+            "success": False,
+            "response": "Your Google account isn't connected. Please click 'Connect Google' in the sidebar first.",
+        }
+
+    tool = registry.get_tool("gmail", creds)
+    if not tool:
+        return {"success": False, "response": "I don't have the Gmail tool available right now."}
+
+    result = tool.run({"action": "send_draft", "draft_id": pending.get("draft_id")})
+    print(f"Send draft result: {result}")
+
+    if isinstance(result, dict) and result.get("success"):
+        return {
+            "success": True,
+            "response": (
+                f"Sent! Your email to {pending.get('to', '')} "
+                f"with the subject \"{pending.get('subject', '')}\" is on its way."
+            ),
+        }
+
+    err = result.get("error") if isinstance(result, dict) else "unknown error"
+    return {
+        "success": False,
+        "response": f"I couldn't send it. The error was: {err}. The draft is still in your Gmail Drafts.",
+    }
+
+
+async def edit_pending_draft(pending: dict, instruction: str, db) -> dict:
+    """Rewrites the pending draft following the user's instruction and updates it in Gmail.
+    Returns {success, response, pending}."""
+    if not pending or pending.get("type") != "send_draft":
+        return {"success": False, "response": "I don't have a draft to edit right now.", "pending": None}
+
+    creds = await get_credentials(FIXED_USER_ID, db)
+    if not creds:
+        return {
+            "success": False,
+            "response": "Your Google account isn't connected. Please click 'Connect Google' in the sidebar first.",
+            "pending": None,
+        }
+
+    tool = registry.get_tool("gmail", creds)
+    if not tool:
+        return {"success": False, "response": "I don't have the Gmail tool available right now.", "pending": None}
+
+    current_to = pending.get("to", "")
+    current_subject = pending.get("subject", "")
+    current_body = pending.get("body", "")
+
+    edit_response = client.chat.completions.create(
+        model="openai/gpt-oss-120b",
+        messages=[{
+            "role": "user",
+            "content": EMAIL_EDIT_PROMPT.format(
+                to=current_to,
+                subject=current_subject,
+                body=current_body,
+                instruction=instruction,
+            ),
+        }],
+        temperature=0.4,
+        max_tokens=700,
+    )
+    raw = edit_response.choices[0].message.content.strip()
+    print(f"Email edit output: {raw}")
+
+    try:
+        data = json.loads(raw.replace("```json", "").replace("```", "").strip())
+    except json.JSONDecodeError:
+        return {
+            "success": False,
+            "response": "I couldn't work out that edit. Could you say it another way? The draft is unchanged.",
+            "pending": pending,
+        }
+
+    new_to = str(data.get("to") or current_to).strip()
+    if not EMAIL_RE.match(new_to):
+        new_to = current_to
+    new_subject = _clean_email_text(data.get("subject") or current_subject)
+    new_body = _clean_email_text(data.get("body") or current_body)
+
+    result = tool.run({
+        "action": "update_draft",
+        "draft_id": pending.get("draft_id"),
+        "to": new_to,
+        "subject": new_subject,
+        "body": new_body,
+    })
+    print(f"Update draft result: {result}")
+
+    if not (isinstance(result, dict) and result.get("success")):
+        err = result.get("error") if isinstance(result, dict) else "unknown error"
+        return {
+            "success": False,
+            "response": f"I couldn't update the draft. The error was: {err}. The old version is still saved.",
+            "pending": pending,
+        }
+
+    new_pending = {
+        **pending,
+        "draft_id": (result.get("data") or {}).get("draft_id", pending.get("draft_id")),
+        "to": new_to,
+        "subject": new_subject,
+        "body": new_body,
+    }
+    reply = (
+        "Updated! Here's the new version. It has NOT been sent yet:\n\n"
+        f"{_draft_preview(new_to, new_subject, new_body)}\n\n"
+        "Say \"send it\" to send it, \"cancel\" to leave it as a draft, or tell me what else to change."
+    )
+    return {"success": True, "response": reply, "pending": new_pending}
+
+
 async def action_node(state: dict, db) -> dict:
     user_message = state.get("message", "")
 
@@ -214,8 +360,12 @@ async def action_node(state: dict, db) -> dict:
 
     print(f"Tool: {tool_name}, Action: {action}")
 
-    # step 2 — email writer for drafts and sends
-    if action in ("draft_email", "send_email") and "context" in params:
+    # sending always needs a yes: a "send" request becomes a draft that waits for confirmation
+    if action == "send_email":
+        action = "draft_email"
+
+    # step 2 — email writer for drafts
+    if action == "draft_email" and "context" in params:
         recipient_name = params.get("recipient_name", "recipient")
         email_response = client.chat.completions.create(
             model="openai/gpt-oss-120b",
@@ -264,31 +414,35 @@ async def action_node(state: dict, db) -> dict:
     result = tool.run(params)
     print(f"Tool result: {result}")
 
-    # for emails, show the real draft/sent text instead of letting the model invent one
-    if action in ("draft_email", "send_email"):
+    # drafts: show the real text and wait for a yes before anything is sent
+    if action == "draft_email":
+        pending = None
         if isinstance(result, dict) and result.get("success"):
-            if action == "draft_email":
-                intro = "Done! I've saved this draft in your Gmail:"
-                outro = "Want me to send it, or change anything?"
-            else:
-                intro = "Sent! Here's what I sent:"
-                outro = ""
+            draft_id = (result.get("data") or {}).get("draft_id")
+            if draft_id:
+                pending = {
+                    "type": "send_draft",
+                    "draft_id": draft_id,
+                    "to": params.get("to", ""),
+                    "subject": params.get("subject", ""),
+                    "body": params.get("body", ""),
+                }
             reply = (
-                f"{intro}\n\n"
-                f"To: {params.get('to', '')}\n"
-                f"Subject: {params.get('subject', '')}\n\n"
-                f"{params.get('body', '')}\n\n"
-                f"{outro}"
-            ).strip()
+                "I've saved this as a draft in your Gmail. It has NOT been sent yet:\n\n"
+                f"{_draft_preview(params.get('to', ''), params.get('subject', ''), params.get('body', ''))}\n\n"
+                "Say \"send it\" to send it, \"cancel\" to leave it as a draft, "
+                "or tell me what to change (for example \"make it shorter\")."
+            )
         else:
             err = result.get("error") if isinstance(result, dict) else "unknown error"
             reply = f"I couldn't complete that email action. The error was: {err}"
         return {
             **state,
             "response": reply,
-            "action_taken": bool(isinstance(result, dict) and result.get("success")),
+            "action_taken": bool(pending),
             "tool_used": tool_name,
             "action": action,
+            "pending_action": pending,
         }
 
     # step 5 — synthesize response
