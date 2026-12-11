@@ -1,4 +1,5 @@
 import os
+import re
 import json
 from datetime import date, datetime, timezone, timedelta
 from groq import Groq
@@ -107,11 +108,11 @@ RECIPIENT:
 USER REQUEST: {context}
 
 ABSOLUTE RULES:
-1. NEVER write anything in square brackets.
-2. If you don't know the name, use their role: "Dear Internship Coordinator"
+1. NEVER write anything in square brackets. Not in the greeting, body, subject or sign-off.
+2. If you don't know the recipient's personal name, greet by role: "Dear Internship Coordinator,". Never invent a name and never write a name placeholder.
 3. Sign as exactly "Lekshmi" only
 4. Use {today} for dates, never [date]
-5. Email must be 100% ready to send
+5. Email must be 100% ready to send, with nothing left for the user to fill in
 
 For professional/formal: "Warm regards,\\nLekshmi"
 For casual: "- Lekshmi"
@@ -138,6 +139,29 @@ STRICT RULES:
 - No code blocks
 
 Respond naturally and warmly."""
+
+
+def _clean_email_text(text: str, recipient_name: str = "") -> str:
+    """Safety net: remove any [placeholder] the model leaves in an email."""
+    if not isinstance(text, str):
+        return text
+
+    role = (recipient_name or "").strip()
+    if role.lower() in ("", "recipient", "there"):
+        role = ""
+
+    # Greeting like "Dear [Coordinator's Name]," -> "Dear Internship Coordinator,"
+    def fix_greeting(match):
+        word = match.group(1).capitalize()
+        if role and "@" not in role:
+            return f"{word} {role.title()}"
+        return "Hello"
+
+    text = re.sub(r"(?im)^(dear|hi|hello)\s+\[[^\]]*\]", fix_greeting, text)
+
+    # Remove any other bracketed placeholder that is left
+    text = re.sub(r"[ \t]*\[[^\]]*\]", "", text)
+    return text.strip()
 
 
 async def action_node(state: dict, db) -> dict:
@@ -174,19 +198,20 @@ async def action_node(state: dict, db) -> dict:
 
     # step 2 — email writer for drafts and sends
     if action in ("draft_email", "send_email") and "context" in params:
+        recipient_name = params.get("recipient_name", "recipient")
         email_response = client.chat.completions.create(
             model="openai/gpt-oss-120b",
             messages=[{
                 "role": "user",
                 "content": EMAIL_WRITER_PROMPT.format(
                     today=date.today().strftime("%B %d, %Y"),
-                    recipient_name=params.get("recipient_name", "recipient"),
+                    recipient_name=recipient_name,
                     to=params.get("to", ""),
                     tone=params.get("tone", "professional"),
                     context=params.get("context", user_message),
                 )
             }],
-            temperature=0.7,
+            temperature=0.5,
             max_tokens=600,
         )
         email_raw = email_response.choices[0].message.content.strip()
@@ -194,11 +219,11 @@ async def action_node(state: dict, db) -> dict:
         try:
             clean_email = email_raw.replace("```json", "").replace("```", "").strip()
             email_data = json.loads(clean_email)
-            params["subject"] = email_data.get("subject", "Hello")
-            params["body"] = email_data.get("body", user_message)
+            params["subject"] = _clean_email_text(email_data.get("subject", "Hello"), recipient_name)
+            params["body"] = _clean_email_text(email_data.get("body", user_message), recipient_name)
         except json.JSONDecodeError:
             params["subject"] = "Message from Lexi"
-            params["body"] = email_raw
+            params["body"] = _clean_email_text(email_raw, recipient_name)
 
     params["action"] = action
 
