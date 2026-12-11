@@ -246,6 +246,33 @@ async def action_node(state: dict, db) -> dict:
     result = tool.run(params)
     print(f"Tool result: {result}")
 
+    # for emails, show the real draft/sent text instead of letting the model invent one
+    if action in ("draft_email", "send_email"):
+        if isinstance(result, dict) and result.get("success"):
+            if action == "draft_email":
+                intro = "Done! I've saved this draft in your Gmail:"
+                outro = "Want me to send it, or change anything?"
+            else:
+                intro = "Sent! Here's what I sent:"
+                outro = ""
+            reply = (
+                f"{intro}\n\n"
+                f"To: {params.get('to', '')}\n"
+                f"Subject: {params.get('subject', '')}\n\n"
+                f"{params.get('body', '')}\n\n"
+                f"{outro}"
+            ).strip()
+        else:
+            err = result.get("error") if isinstance(result, dict) else "unknown error"
+            reply = f"I couldn't complete that email action. The error was: {err}"
+        return {
+            **state,
+            "response": reply,
+            "action_taken": bool(isinstance(result, dict) and result.get("success")),
+            "tool_used": tool_name,
+            "action": action,
+        }
+
     # step 5 — synthesize response
     synthesis_response = client.chat.completions.create(
         model="openai/gpt-oss-120b",
