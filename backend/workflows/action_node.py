@@ -9,6 +9,8 @@ from services.google_auth import get_credentials
 client = Groq(api_key=os.getenv("GROQ_API_KEY"))
 FIXED_USER_ID = "lexi_user_main"
 
+IST = timezone(timedelta(hours=5, minutes=30))
+
 INTENT_PROMPT = """You are Lexi's action router. Extract the intent from the user message and return JSON.
 
 GMAIL rules:
@@ -35,9 +37,10 @@ DRIVE rules:
 
 For create_event extract:
 - title: event name
-- start: ISO 8601 datetime (assume IST = UTC+5:30, e.g. "2026-07-15T15:00:00+05:30")
+- start: ISO 8601 datetime in IST (UTC+5:30), e.g. "2026-07-15T15:00:00+05:30"
 - end: ISO 8601 datetime (default 1 hour after start)
 - attendees: list of email addresses if mentioned
+- Work out the date from the CURRENT DATE given at the top. The dates in the examples below are only format examples, never use them as the real date.
 
 For send_email and draft_email extract:
 - to: recipient email
@@ -129,7 +132,7 @@ Result from backend:
 
 STRICT RULES:
 - Use EXACT numbers from result — never estimate
-- For calendar events — list them clearly with time and title
+- For calendar events — list them clearly with time and title (times are in IST)
 - For "is free" — say clearly if they are free or busy and list what's there
 - For created events — confirm the event name, date and time
 - For drive files — list file names and offer to open/summarize
@@ -139,6 +142,21 @@ STRICT RULES:
 - No code blocks
 
 Respond naturally and warmly."""
+
+
+def _now_ist() -> datetime:
+    return datetime.now(IST)
+
+
+def _date_context() -> str:
+    now = _now_ist()
+    tomorrow = now + timedelta(days=1)
+    return (
+        f"CURRENT DATE AND TIME (India, IST): {now.strftime('%A, %B %d, %Y, %I:%M %p')}.\n"
+        f"Tomorrow is {tomorrow.strftime('%A, %B %d, %Y')}.\n"
+        "Work out relative dates like today, tomorrow, next Friday from this. "
+        "All times are IST (+05:30).\n\n"
+    )
 
 
 def _clean_email_text(text: str, recipient_name: str = "") -> str:
@@ -173,7 +191,7 @@ async def action_node(state: dict, db) -> dict:
     # step 1 — route intent
     intent_response = client.chat.completions.create(
         model="openai/gpt-oss-120b",
-        messages=[{"role": "user", "content": INTENT_PROMPT + user_message}],
+        messages=[{"role": "user", "content": _date_context() + INTENT_PROMPT + user_message}],
         temperature=0,
         max_tokens=800,
     )
@@ -204,7 +222,7 @@ async def action_node(state: dict, db) -> dict:
             messages=[{
                 "role": "user",
                 "content": EMAIL_WRITER_PROMPT.format(
-                    today=date.today().strftime("%B %d, %Y"),
+                    today=_now_ist().strftime("%B %d, %Y"),
                     recipient_name=recipient_name,
                     to=params.get("to", ""),
                     tone=params.get("tone", "professional"),
