@@ -8,9 +8,19 @@ from routes.tts import router as tts_router
 
 app = FastAPI(title="Stratify AI")
 
+# Only these sites may call the backend from a browser
+allowed_origins = [
+    "https://stratify-ai-tan.vercel.app",
+    "http://localhost:3000",
+]
+
+frontend_url = os.getenv("FRONTEND_URL", "").strip().rstrip("/")
+if frontend_url and frontend_url not in allowed_origins:
+    allowed_origins.append(frontend_url)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=allowed_origins,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
