@@ -31,6 +31,8 @@ class GmailTool(BaseTool):
                 params.get("subject"),
                 params.get("body"),
             )
+        elif action == "send_draft":
+            return self._send_draft(params.get("draft_id"))
         elif action == "unread_count":
             return self._unread_count()
         else:
@@ -295,5 +297,22 @@ class GmailTool(BaseTool):
 
             return {"success": True, "data": {"draft_id": result["id"]}, "error": None}
 
+        except Exception as e:
+            return {"success": False, "data": None, "error": str(e)}
+
+    def _send_draft(self, draft_id: str) -> dict:
+        try:
+            if not draft_id:
+                return {"success": False, "data": None, "error": "No draft ID to send."}
+            service = self._get_service()
+            result = service.users().drafts().send(
+                userId="me",
+                body={"id": draft_id},
+            ).execute()
+            return {
+                "success": True,
+                "data": {"message_id": result.get("id"), "draft_id": draft_id},
+                "error": None,
+            }
         except Exception as e:
             return {"success": False, "data": None, "error": str(e)}
