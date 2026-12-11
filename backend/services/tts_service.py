@@ -5,7 +5,7 @@ import traceback
 
 import edge_tts
 
-VOICE = os.getenv("EDGE_TTS_VOICE", "en-IN-NeerjaNeural")
+VOICE = os.getenv("EDGE_TTS_VOICE", "en-US-AriaNeural")
 
 
 def _clean_text(text: str) -> str:
